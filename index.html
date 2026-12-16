@@ -1,0 +1,1002 @@
+<!DOCTYPE html>
+<html lang="es"><head>
+<script data-gemini-client-app-runtime="true" data-bard-client-injected="true">(function() {
+  // Rate limit: cap messages per 1000ms window to avoid freezing parent window on infinite log loops
+  var MAX_MESSAGES_PER_SEC = 100;
+  var windowStart = Date.now();
+  var sentCount = 0;
+  function postToParent(msg) {
+    var now = Date.now();
+    if (now - windowStart >= 1000) {
+      windowStart = now;
+      sentCount = 0;
+    }
+    if (sentCount >= MAX_MESSAGES_PER_SEC) {
+      return;
+    }
+    sentCount++;
+    window.parent.postMessage(msg, '*');
+  }
+
+  // 1. Console & Error Interception
+  var originalConsoleLog = console.log;
+  var originalConsoleWarn = console.warn;
+  var originalConsoleError = console.error;
+
+  function stringifyArg(arg) {
+    if (arg instanceof Error) {
+      return arg.message || String(arg);
+    }
+    if (typeof arg === 'object' && arg !== null) {
+      try {
+        return JSON.stringify(arg);
+      } catch (e) {
+        return '[Circular Object]';
+      }
+    }
+    return String(arg);
+  }
+
+  function stringifyArgs(args) {
+    var parts = [];
+    for (var i = 0; i < args.length; i++) {
+      parts.push(stringifyArg(args[i]));
+    }
+    return parts.join(' ');
+  }
+
+  function getErrorDetails(err) {
+    if (err instanceof Error) {
+      return {
+        message: err.message || String(err),
+        name: err.name || 'Error',
+        stack: err.stack || null
+      };
+    }
+    try {
+      return {
+        message: typeof err === 'string' ? err : JSON.stringify(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    } catch (e) {
+      return {
+        message: String(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    }
+  }
+
+  console.log = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'log',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleLog) {
+      originalConsoleLog.apply(console, args);
+    }
+  };
+
+  console.warn = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'warn',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleWarn) {
+      originalConsoleWarn.apply(console, args);
+    }
+  };
+
+  console.error = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var errArg = null;
+    for (var i = 0; i < args.length; i++) {
+      if (args[i] instanceof Error || (args[i] && typeof args[i] === 'object' && 'stack' in args[i])) {
+        errArg = args[i];
+        break;
+      }
+    }
+    var first = args[0];
+    var details = getErrorDetails(errArg || first);
+    var name = first instanceof Error ? getErrorDetails(first).name : 'ConsoleLoggedError';
+    var message = args.length > 1 ? stringifyArgs(args) : details.message;
+    postToParent({
+      type: 'error',
+      source: 'CONSOLE_ERROR',
+      message: message,
+      name: name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+    if (originalConsoleError) {
+      originalConsoleError.apply(console, args);
+    }
+  };
+
+  window.addEventListener('error', function(event) {
+    var details = event.error ? getErrorDetails(event.error) : {
+      message: event.message || 'Script error',
+      name: 'GlobalError',
+      stack: null
+    };
+    postToParent({
+      type: 'error',
+      source: 'global',
+      message: details.message,
+      name: details.name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  window.addEventListener('unhandledrejection', function(event) {
+    var details = getErrorDetails(event.reason);
+    postToParent({
+      type: 'error',
+      source: 'unhandledrejection',
+      message: details.message || 'Unhandled Promise Rejection',
+      name: details.name || 'UnhandledRejection',
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  // 2. Prevent Scroll Chaining
+(function() {
+  if (window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__) {
+    return;
+  }
+  window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__ = true;
+
+  var SCROLL_KEYS = {
+    'ArrowUp': 1, 'ArrowDown': 1, 'ArrowLeft': 1, 'ArrowRight': 1,
+    ' ': 1, 'Spacebar': 1, 'PageUp': 1, 'PageDown': 1, 'Home': 1, 'End': 1
+  };
+  var HORIZONTAL_KEYS = { 'ArrowLeft': 1, 'ArrowRight': 1 };
+  var SPACE_KEYS = { ' ': 1, 'Spacebar': 1 };
+  var INTERACTIVE_SPACE_SELECTOR =
+    "button, a, summary, [role='button'], [role='checkbox'], [role='tab'], [role='switch'], [role='menuitem'], [role='option'], [role='radio'], [role='slider']";
+
+  function isTextEntryTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    return tagName === 'INPUT' || tagName === 'TEXTAREA' ||
+      tagName === 'SELECT' || target.isContentEditable === true;
+  }
+
+  function isInteractiveSpaceTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    if (tagName === 'BUTTON' || tagName === 'A' || tagName === 'SUMMARY') {
+      return true;
+    }
+    return typeof target.closest === 'function' && Boolean(target.closest(INTERACTIVE_SPACE_SELECTOR));
+  }
+
+  function canScroll(node, horizontal) {
+    var overflows = horizontal ? node.scrollWidth > node.clientWidth
+                               : node.scrollHeight > node.clientHeight;
+    if (!overflows) return false;
+    var style = window.getComputedStyle(node);
+    var overflow = horizontal ? style.overflowX : style.overflowY;
+    return overflow === 'auto' || overflow === 'scroll';
+  }
+
+  function hasScrollableAncestor(target, horizontal) {
+    var node = target;
+    while (node && node !== document.documentElement) {
+      if (canScroll(node, horizontal)) return true;
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function rootCanScroll(horizontal) {
+    var scroller = document.scrollingElement || document.documentElement;
+    if (!scroller) return false;
+    return horizontal ? scroller.scrollWidth > window.innerWidth + 1
+                      : scroller.scrollHeight > window.innerHeight + 1;
+  }
+
+  window.addEventListener('keydown', function(event) {
+    if (!SCROLL_KEYS[event.key]) return;
+    if (event.defaultPrevented) return;
+    if (event.altKey || event.metaKey || event.ctrlKey) return;
+    if (isTextEntryTarget(event.target)) return;
+    if (SPACE_KEYS[event.key] && isInteractiveSpaceTarget(event.target)) return;
+
+    var horizontal = !!HORIZONTAL_KEYS[event.key];
+    if (rootCanScroll(horizontal)) return;
+    if (hasScrollableAncestor(event.target, horizontal)) return;
+
+    event.preventDefault();
+  }, { passive: false });
+})();
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+  var PROTOCOL_RELATIVE_RE = /^\/\/[^/\s\\]/;
+
+  function postBlocked(href) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(
+        {
+          type: 'blockedRelativeNavigation',
+          href: typeof href === 'string' ? href.slice(0, 200) : ''
+        },
+        '*'
+      );
+    }
+  }
+
+  function parseHttpUrl(raw) {
+    try {
+      var parsed = new URL(raw);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed;
+      }
+    } catch (err) {}
+    return null;
+  }
+
+  // SafeContentFrame runs on protocol 'blob:' with origin 'https://<hash>.scf.usercontent.goog'
+  // (or on 'https:' under unsafeDocumentWrite), so compare origin regardless of loc.protocol.
+  function isSameSandboxOriginHttpUrl(parsed) {
+    var loc = window.location;
+    return Boolean(loc && loc.origin && loc.origin !== 'null' && parsed.origin === loc.origin);
+  }
+
+  function isSameDocumentHashUrl(parsed) {
+    var loc = window.location;
+    if (!loc || !parsed.hash) {
+      return false;
+    }
+    return (
+      parsed.protocol === loc.protocol &&
+      parsed.origin === loc.origin &&
+      parsed.pathname === loc.pathname &&
+      parsed.search === loc.search
+    );
+  }
+
+  // Action-less forms and href="" resolve to the current blob: URL (plus a query string for GET),
+  // which cannot be re-fetched and lands on an error page instead of reloading the preview.
+  function isCurrentBlobDocumentUrl(parsed) {
+    var loc = window.location;
+    if (!loc || loc.protocol !== 'blob:' || parsed.protocol !== 'blob:') {
+      return false;
+    }
+    var currentHref = typeof loc.href === 'string' ? loc.href : '';
+    return parsed.href.split(/[?#]/)[0] === currentHref.split(/[?#]/)[0];
+  }
+
+  function getExternalBaseUrl() {
+    var baseEl = document.querySelector('base[href]');
+    if (!baseEl) {
+      return null;
+    }
+    var rawBase = (baseEl.getAttribute('href') || '').trim();
+    if (!rawBase) {
+      return null;
+    }
+    var candidate = PROTOCOL_RELATIVE_RE.test(rawBase) ? 'https:' + rawBase : rawBase;
+    var parsed = parseHttpUrl(candidate);
+    if (!parsed || isSameSandboxOriginHttpUrl(parsed)) {
+      return null;
+    }
+    return parsed;
+  }
+
+  function getTargetElement(target) {
+    if (!target) {
+      return null;
+    }
+    return target.nodeType === 1 ? target : target.parentElement || null;
+  }
+
+  function isPrimaryUnmodifiedClick(event) {
+    return (
+      (typeof event.button !== 'number' || event.button === 0) &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey
+    );
+  }
+
+  function openExternalUrl(url) {
+    if (typeof window.open === 'function') {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  }
+
+  function handleExternalOrSameOriginHttp(event, rawHref, parsed, targetAttr, forceOpenInNewTab) {
+    if (isSameDocumentHashUrl(parsed)) {
+      return;
+    }
+    if (isSameSandboxOriginHttpUrl(parsed)) {
+      event.preventDefault();
+      postBlocked(rawHref);
+      return;
+    }
+    if ((forceOpenInNewTab || targetAttr !== '_blank') && isPrimaryUnmodifiedClick(event)) {
+      event.preventDefault();
+      openExternalUrl(parsed.href);
+    }
+  }
+
+  // Bubble phase on window so guest SPA routers and document click listeners that call
+  // event.preventDefault() run before this fallback intercepts the navigation.
+  window.addEventListener('click', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element || typeof element.closest !== 'function') {
+      return;
+    }
+    var anchor = element.closest('a[href], area[href]');
+    if (!anchor || anchor.hasAttribute('download')) {
+      return;
+    }
+    var rawHref = (anchor.getAttribute('href') || '').trim();
+    // Empty href="" is a cross-document navigation to the current document (or <base href>), so it
+    // falls through to the external-base / blocked handling below instead of returning early.
+    if (rawHref.charAt(0) === '#') {
+      return;
+    }
+    var targetAttr = (anchor.getAttribute('target') || '').trim().toLowerCase();
+    var isBlob = Boolean(window.location && window.location.protocol === 'blob:');
+
+    if (PROTOCOL_RELATIVE_RE.test(rawHref)) {
+      var protoUrl = parseHttpUrl('https:' + rawHref);
+      if (protoUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, protoUrl, targetAttr, isBlob);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawHref)) {
+      var scheme = rawHref.slice(0, rawHref.indexOf(':') + 1).toLowerCase();
+      if (scheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawHref);
+        return;
+      }
+      if (scheme !== 'http:' && scheme !== 'https:') {
+        return;
+      }
+      var httpUrl = parseHttpUrl(rawHref);
+      if (httpUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, httpUrl, targetAttr, false);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedExternal = new URL(rawHref, externalBase.href);
+        if (resolvedExternal.protocol === 'http:' || resolvedExternal.protocol === 'https:') {
+          if (targetAttr !== '_blank' && isPrimaryUnmodifiedClick(event)) {
+            event.preventDefault();
+            openExternalUrl(resolvedExternal.href);
+          }
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawHref);
+  });
+
+  // Bubble-phase submit fallback so relative/same-origin/actionless <form> submissions are blocked
+  // on browsers without Navigation API and on target="_blank" forms while preserving SPA onSubmit
+  // handlers that call event.preventDefault() and in-document method="dialog" forms.
+  window.addEventListener('submit', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element) {
+      return;
+    }
+    var form =
+      element.tagName && element.tagName.toUpperCase() === 'FORM'
+        ? element
+        : typeof element.closest === 'function'
+          ? element.closest('form')
+          : null;
+    if (!form || typeof form.getAttribute !== 'function') {
+      return;
+    }
+    var submitter = event.submitter;
+    var hasSubmitterMethod = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formmethod')
+    );
+    var method = (
+      (hasSubmitterMethod ? submitter.getAttribute('formmethod') : form.getAttribute('method')) || ''
+    )
+      .trim()
+      .toLowerCase();
+    if (method === 'dialog') {
+      return;
+    }
+    var hasSubmitterAction = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formaction')
+    );
+    var rawAction = (
+      (hasSubmitterAction ? submitter.getAttribute('formaction') : form.getAttribute('action')) || ''
+    ).trim();
+
+    if (PROTOCOL_RELATIVE_RE.test(rawAction)) {
+      var protoActionUrl = parseHttpUrl('https:' + rawAction);
+      if (protoActionUrl && isSameSandboxOriginHttpUrl(protoActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawAction)) {
+      var actionScheme = rawAction.slice(0, rawAction.indexOf(':') + 1).toLowerCase();
+      if (actionScheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawAction);
+        return;
+      }
+      if (actionScheme !== 'http:' && actionScheme !== 'https:') {
+        return;
+      }
+      var httpActionUrl = parseHttpUrl(rawAction);
+      if (httpActionUrl && isSameSandboxOriginHttpUrl(httpActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedAction = new URL(rawAction, externalBase.href);
+        if (
+          (resolvedAction.protocol === 'http:' || resolvedAction.protocol === 'https:') &&
+          !isSameSandboxOriginHttpUrl(resolvedAction)
+        ) {
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawAction);
+  });
+
+  // Defense-in-depth for cross-document relative navigations that bypass click/submit (for example
+  // programmatic form.submit() or clicks whose propagation was stopped without preventDefault).
+  if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+    window.navigation.addEventListener('navigate', function(event) {
+      if (
+        event.defaultPrevented ||
+        !event.cancelable ||
+        event.hashChange ||
+        event.downloadRequest ||
+        event.navigationType === 'reload'
+      ) {
+        return;
+      }
+      var dest = event.destination;
+      if (!dest || dest.sameDocument) {
+        return;
+      }
+      var destUrl = typeof dest.url === 'string' ? dest.url.trim() : '';
+      var isBlockedDest = false;
+      if (!destUrl || destUrl === 'about:blank' || destUrl === 'about:blank#blocked') {
+        isBlockedDest = true;
+      } else {
+        try {
+          var parsedDest = new URL(destUrl);
+          if (
+            parsedDest.protocol === 'file:' ||
+            ((parsedDest.protocol === 'http:' || parsedDest.protocol === 'https:') &&
+              isSameSandboxOriginHttpUrl(parsedDest)) ||
+            isCurrentBlobDocumentUrl(parsedDest)
+          ) {
+            isBlockedDest = true;
+          }
+        } catch (err) {
+          isBlockedDest = true;
+        }
+      }
+      if (!isBlockedDest) {
+        return;
+      }
+      event.preventDefault();
+      var sourceEl = event.sourceElement;
+      var reportedHref = '';
+      if (sourceEl && typeof sourceEl.getAttribute === 'function') {
+        reportedHref = (
+          sourceEl.getAttribute('formaction') ||
+          sourceEl.getAttribute('href') ||
+          sourceEl.getAttribute('action') ||
+          ''
+        ).trim();
+        if (!reportedHref && sourceEl.form && typeof sourceEl.form.getAttribute === 'function') {
+          reportedHref = (sourceEl.form.getAttribute('action') || '').trim();
+        }
+      }
+      if (
+        !reportedHref &&
+        destUrl &&
+        destUrl.charAt(0) !== ':' &&
+        destUrl.indexOf('blob:') !== 0 &&
+        destUrl !== 'about:blank' &&
+        destUrl !== 'about:blank#blocked'
+      ) {
+        reportedHref = destUrl;
+      }
+      postBlocked(reportedHref);
+    });
+  }
+})();</script>
+<script data-bard-client-injected="true" data-gemini-inline-edit="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  document.addEventListener('input', function(event) {
+    var target = event.target;
+    if (
+      target &&
+      (target.isContentEditable === true ||
+        (typeof target.hasAttribute === 'function' && target.hasAttribute('contenteditable')))
+    ) {
+      if (!document.documentElement) {
+        return;
+      }
+      var clonedDoc = document.cloneNode(true);
+      var injectedScripts = clonedDoc.querySelectorAll('[data-bard-client-injected="true"]');
+      for (var i = 0; i < injectedScripts.length; i++) {
+        if (injectedScripts[i].parentNode) {
+          injectedScripts[i].parentNode.removeChild(injectedScripts[i]);
+        }
+      }
+      window.parent.postMessage(
+        {
+          type: 'inlineEdit',
+          html: '<!DOCTYPE html>\n' + clonedDoc.documentElement.outerHTML
+        },
+        '*'
+      );
+    }
+  });
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var OVERLAY_SELECTOR =
+    'dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [role="combobox"][aria-expanded="true"]';
+
+  function isVisibleOverlay(element) {
+    if (element.closest('[hidden], [aria-hidden="true"], [inert]')) {
+      return false;
+    }
+    if (window.getComputedStyle(element).visibility === 'hidden') {
+      return false;
+    }
+    for (var cur = element; cur; cur = cur.parentElement) {
+      if (window.getComputedStyle(cur).display === 'none') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function hasOpenOverlay() {
+    var candidates = document.querySelectorAll(OVERLAY_SELECTOR);
+    for (var i = 0; i < candidates.length; i++) {
+      if (isVisibleOverlay(candidates[i])) {
+        return true;
+      }
+    }
+    try {
+      if (document.querySelector('[popover]:popover-open')) {
+        return true;
+      }
+    } catch (err) {}
+    return false;
+  }
+
+  function isNonEmptySearchInput(target) {
+    return Boolean(target) &&
+      target.tagName === 'INPUT' &&
+      typeof target.type === 'string' &&
+      target.type.toLowerCase() === 'search' &&
+      typeof target.value === 'string' &&
+      target.value.length > 0;
+  }
+
+  function hasTextSelection() {
+    var selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+    return Boolean(selection) && !selection.isCollapsed && String(selection.toString()).trim().length > 0;
+  }
+
+  function isPlainEscape(event) {
+    return event.key === 'Escape' &&
+      !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+      !event.isComposing && !event.repeat && event.keyCode !== 229;
+  }
+
+  var blockedOnCapture = false;
+  window.addEventListener('keydown', function(event) {
+    if (event.key === 'Escape') {
+      blockedOnCapture =
+        hasOpenOverlay() || isNonEmptySearchInput(event.target) || hasTextSelection();
+    }
+  }, { capture: true });
+
+  window.addEventListener('keydown', function(event) {
+    if (!isPlainEscape(event) || event.defaultPrevented || blockedOnCapture) {
+      return;
+    }
+    setTimeout(function() {
+      if (event.defaultPrevented) {
+        return;
+      }
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'escapeKey' }, '*');
+      }
+    }, 0);
+  });
+})();</script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Cashea Activo</title>
+
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- Google Fonts: Inter -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:ital,wght@0,700;0,800;0,900;1,700;1,800;1,900&amp;display=swap" rel="stylesheet">
+
+  <!-- QRCode.js para generación real del Código QR -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+
+  <style>
+    html, body {
+      background-color: #000000 !important;
+      color: #FFFFFF;
+      font-family: 'Inter', sans-serif;
+      margin: 0;
+      padding: 0;
+      overflow-x: hidden;
+    }
+
+    #qrcode img, #qrcode canvas {
+      margin: 0 auto;
+      border-radius: 12px;
+      display: block;
+    }
+  </style>
+<style>*, ::before, ::after{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }::backdrop{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }/* ! tailwindcss v3.4.17 | MIT License | https://tailwindcss.com */*,::after,::before{box-sizing:border-box;border-width:0;border-style:solid;border-color:#e5e7eb}::after,::before{--tw-content:''}:host,html{line-height:1.5;-webkit-text-size-adjust:100%;-moz-tab-size:4;tab-size:4;font-family:ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";font-feature-settings:normal;font-variation-settings:normal;-webkit-tap-highlight-color:transparent}body{margin:0;line-height:inherit}hr{height:0;color:inherit;border-top-width:1px}abbr:where([title]){-webkit-text-decoration:underline dotted;text-decoration:underline dotted}h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit}a{color:inherit;text-decoration:inherit}b,strong{font-weight:bolder}code,kbd,pre,samp{font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;font-feature-settings:normal;font-variation-settings:normal;font-size:1em}small{font-size:80%}sub,sup{font-size:75%;line-height:0;position:relative;vertical-align:baseline}sub{bottom:-.25em}sup{top:-.5em}table{text-indent:0;border-color:inherit;border-collapse:collapse}button,input,optgroup,select,textarea{font-family:inherit;font-feature-settings:inherit;font-variation-settings:inherit;font-size:100%;font-weight:inherit;line-height:inherit;letter-spacing:inherit;color:inherit;margin:0;padding:0}button,select{text-transform:none}button,input:where([type=button]),input:where([type=reset]),input:where([type=submit]){-webkit-appearance:button;background-color:transparent;background-image:none}:-moz-focusring{outline:auto}:-moz-ui-invalid{box-shadow:none}progress{vertical-align:baseline}::-webkit-inner-spin-button,::-webkit-outer-spin-button{height:auto}[type=search]{-webkit-appearance:textfield;outline-offset:-2px}::-webkit-search-decoration{-webkit-appearance:none}::-webkit-file-upload-button{-webkit-appearance:button;font:inherit}summary{display:list-item}blockquote,dd,dl,figure,h1,h2,h3,h4,h5,h6,hr,p,pre{margin:0}fieldset{margin:0;padding:0}legend{padding:0}menu,ol,ul{list-style:none;margin:0;padding:0}dialog{padding:0}textarea{resize:vertical}input::placeholder,textarea::placeholder{opacity:1;color:#9ca3af}[role=button],button{cursor:pointer}:disabled{cursor:default}audio,canvas,embed,iframe,img,object,svg,video{display:block;vertical-align:middle}img,video{max-width:100%;height:auto}[hidden]:where(:not([hidden=until-found])){display:none}.pointer-events-none{pointer-events:none}.fixed{position:fixed}.absolute{position:absolute}.relative{position:relative}.inset-0{inset:0px}.bottom-4{bottom:1rem}.left-1\/2{left:50%}.right-4{right:1rem}.top-4{top:1rem}.top-5{top:1.25rem}.z-30{z-index:30}.z-50{z-index:50}.mb-1\.5{margin-bottom:0.375rem}.mb-4{margin-bottom:1rem}.mt-0\.5{margin-top:0.125rem}.mt-1{margin-top:0.25rem}.mt-1\.5{margin-top:0.375rem}.block{display:block}.flex{display:flex}.grid{display:grid}.hidden{display:none}.h-2{height:0.5rem}.h-3\.5{height:0.875rem}.h-8{height:2rem}.h-auto{height:auto}.max-h-\[84vh\]{max-height:84vh}.min-h-screen{min-height:100vh}.w-2{width:0.5rem}.w-3\.5{width:0.875rem}.w-8{width:2rem}.w-full{width:100%}.max-w-\[460px\]{max-width:460px}.max-w-md{max-width:28rem}.-translate-x-1\/2{--tw-translate-x:-50%;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.-translate-y-2{--tw-translate-y:-0.5rem;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.translate-y-0{--tw-translate-y:0px;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.transform{transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.cursor-pointer{cursor:pointer}.select-none{-webkit-user-select:none;user-select:none}.grid-cols-2{grid-template-columns:repeat(2, minmax(0, 1fr))}.flex-col{flex-direction:column}.items-center{align-items:center}.justify-center{justify-content:center}.gap-1\.5{gap:0.375rem}.gap-2{gap:0.5rem}.gap-2\.5{gap:0.625rem}.rounded-2xl{border-radius:1rem}.rounded-3xl{border-radius:1.5rem}.rounded-full{border-radius:9999px}.rounded-xl{border-radius:0.75rem}.border{border-width:1px}.border-\[\#FFE600\]\/60{border-color:rgb(255 230 0 / 0.6)}.border-zinc-800{--tw-border-opacity:1;border-color:rgb(39 39 42 / var(--tw-border-opacity, 1))}.bg-\[\#0D0D0F\]{--tw-bg-opacity:1;background-color:rgb(13 13 15 / var(--tw-bg-opacity, 1))}.bg-\[\#FFE600\]{--tw-bg-opacity:1;background-color:rgb(255 230 0 / var(--tw-bg-opacity, 1))}.bg-black{--tw-bg-opacity:1;background-color:rgb(0 0 0 / var(--tw-bg-opacity, 1))}.bg-black\/90{background-color:rgb(0 0 0 / 0.9)}.bg-white{--tw-bg-opacity:1;background-color:rgb(255 255 255 / var(--tw-bg-opacity, 1))}.bg-zinc-900{--tw-bg-opacity:1;background-color:rgb(24 24 27 / var(--tw-bg-opacity, 1))}.bg-zinc-950\/90{background-color:rgb(9 9 11 / 0.9)}.p-4{padding:1rem}.p-6{padding:1.5rem}.px-3{padding-left:0.75rem;padding-right:0.75rem}.px-3\.5{padding-left:0.875rem;padding-right:0.875rem}.px-4{padding-left:1rem;padding-right:1rem}.py-2{padding-top:0.5rem;padding-bottom:0.5rem}.py-2\.5{padding-top:0.625rem;padding-bottom:0.625rem}.py-3{padding-top:0.75rem;padding-bottom:0.75rem}.text-\[11px\]{font-size:11px}.text-sm{font-size:0.875rem;line-height:1.25rem}.text-xl{font-size:1.25rem;line-height:1.75rem}.text-xs{font-size:0.75rem;line-height:1rem}.font-black{font-weight:900}.font-bold{font-weight:700}.font-extrabold{font-weight:800}.font-semibold{font-weight:600}.uppercase{text-transform:uppercase}.leading-relaxed{line-height:1.625}.tracking-wide{letter-spacing:0.025em}.tracking-wider{letter-spacing:0.05em}.text-\[\#FFE600\]{--tw-text-opacity:1;color:rgb(255 230 0 / var(--tw-text-opacity, 1))}.text-amber-400{--tw-text-opacity:1;color:rgb(251 191 36 / var(--tw-text-opacity, 1))}.text-black{--tw-text-opacity:1;color:rgb(0 0 0 / var(--tw-text-opacity, 1))}.text-white{--tw-text-opacity:1;color:rgb(255 255 255 / var(--tw-text-opacity, 1))}.text-zinc-400{--tw-text-opacity:1;color:rgb(161 161 170 / var(--tw-text-opacity, 1))}.opacity-0{opacity:0}.opacity-100{opacity:1}.shadow-2xl{--tw-shadow:0 25px 50px -12px rgb(0 0 0 / 0.25);--tw-shadow-colored:0 25px 50px -12px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-lg{--tw-shadow:0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);--tw-shadow-colored:0 10px 15px -3px var(--tw-shadow-color), 0 4px 6px -4px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.outline-none{outline:2px solid transparent;outline-offset:2px}.drop-shadow-\[0_0_35px_rgba\(255\2c 230\2c 0\2c 0\.08\)\]{--tw-drop-shadow:drop-shadow(0 0 35px rgba(255,230,0,0.08));filter:var(--tw-blur) var(--tw-brightness) var(--tw-contrast) var(--tw-grayscale) var(--tw-hue-rotate) var(--tw-invert) var(--tw-saturate) var(--tw-sepia) var(--tw-drop-shadow)}.backdrop-blur-md{--tw-backdrop-blur:blur(12px);-webkit-backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia);backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia)}.transition-all{transition-property:all;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms}.transition-colors{transition-property:color, background-color, border-color, fill, stroke, -webkit-text-decoration-color;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke, -webkit-text-decoration-color;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms}.duration-300{transition-duration:300ms}.hover\:border-\[\#FFE600\]:hover{--tw-border-opacity:1;border-color:rgb(255 230 0 / var(--tw-border-opacity, 1))}.hover\:bg-\[\#FFD000\]:hover{--tw-bg-opacity:1;background-color:rgb(255 208 0 / var(--tw-bg-opacity, 1))}.hover\:bg-zinc-800:hover{--tw-bg-opacity:1;background-color:rgb(39 39 42 / var(--tw-bg-opacity, 1))}.hover\:bg-zinc-900:hover{--tw-bg-opacity:1;background-color:rgb(24 24 27 / var(--tw-bg-opacity, 1))}.hover\:text-\[\#FFE600\]:hover{--tw-text-opacity:1;color:rgb(255 230 0 / var(--tw-text-opacity, 1))}.hover\:text-white:hover{--tw-text-opacity:1;color:rgb(255 255 255 / var(--tw-text-opacity, 1))}.focus\:border-\[\#FFE600\]:focus{--tw-border-opacity:1;border-color:rgb(255 230 0 / var(--tw-border-opacity, 1))}@media (min-width: 640px){.sm\:p-8{padding:2rem}.sm\:text-sm{font-size:0.875rem;line-height:1.25rem}}</style></head>
+<body class="bg-black text-white min-h-screen flex flex-col items-center justify-center relative select-none">
+
+  <!-- Toast / Notificación discreta -->
+  <div id="toast" class="fixed top-5 left-1/2 -translate-x-1/2 z-50 pointer-events-none transition-all duration-300 transform opacity-0 -translate-y-2">
+    <div class="bg-zinc-900 border border-[#FFE600]/60 text-white px-4 py-2.5 rounded-full text-xs font-bold shadow-lg flex items-center gap-2">
+      <span class="w-2 h-2 rounded-full bg-[#FFE600]"></span>
+      <span id="toast-text">Código QR descargado en PNG</span>
+    </div>
+  </div>
+
+  <!-- VISTA PRINCIPAL LIMPIA: Arte gráfico exacto centrado sobre fondo negro puro -->
+  <main class="w-full min-h-screen flex items-center justify-center p-4 sm:p-8">
+    <div class="w-full max-w-[460px] flex items-center justify-center">
+      <!-- Arte SVG Vectorial de Alta Nitidez fiel a la imagen -->
+      <svg id="cashea-artwork" viewBox="0 0 800 1000" class="w-full h-auto max-h-[84vh] drop-shadow-[0_0_35px_rgba(255,230,0,0.08)]" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Chama perdon, taba pelando pero no te preocupes que el cashea ya esta activo">
+        <defs>
+          <!-- Resplandor neón amarillo sutil -->
+          <filter id="neon-glow" x="-20%" y="-20%" width="140%" height="140%">
+            <feGaussianBlur stdDeviation="7" result="blur"></feGaussianBlur>
+            <feMerge>
+              <feMergeNode in="blur"></feMergeNode>
+              <feMergeNode in="SourceGraphic"></feMergeNode>
+            </feMerge>
+          </filter>
+        </defs>
+
+        <!-- Fondo Negro Puro -->
+        <rect width="800" height="1000" fill="#000000"></rect>
+
+        <!-- Píldora Superior Amarilla: ● CASHEA ACTIVO -->
+        <g transform="translate(400, 215)">
+          <rect x="-126" y="-22" width="252" height="44" rx="22" fill="#FFE600"></rect>
+          <circle cx="-94" cy="0" r="6.5" fill="#000000"></circle>
+          <text x="10" y="7" fill="#000000" font-family="Inter, Arial, sans-serif" font-weight="900" font-size="20" letter-spacing="0.8" text-anchor="middle">
+            CASHEA ACTIVO
+          </text>
+        </g>
+
+        <!-- Texto Principal Centrado con ligera inclinación dinámica -->
+        <g transform="translate(400, 485) rotate(-3.5)">
+          <!-- Línea 1: Chama -->
+          <text x="0" y="-108" fill="#FFFFFF" font-family="Inter, Arial, sans-serif" font-weight="900" font-style="italic" font-size="108" letter-spacing="-2" text-anchor="middle">
+            Chama
+          </text>
+
+          <!-- Línea 2: perdon, taba pelando -->
+          <text x="0" y="-32" fill="#FFFFFF" font-family="Inter, Arial, sans-serif" font-weight="800" font-style="italic" font-size="53" letter-spacing="-0.8" text-anchor="middle">
+            perdon, taba pelando
+          </text>
+
+          <!-- Línea 3: pero no te preocupes -->
+          <text x="0" y="34" fill="#FFFFFF" font-family="Inter, Arial, sans-serif" font-weight="800" font-style="italic" font-size="53" letter-spacing="-0.8" text-anchor="middle">
+            pero no te preocupes
+          </text>
+
+          <!-- Línea 4: que el cashea -->
+          <text x="0" y="124" fill="#FFE600" font-family="Inter, Arial, sans-serif" font-weight="900" font-style="italic" font-size="84" letter-spacing="-1.5" text-anchor="middle">
+            que el cashea
+          </text>
+
+          <!-- Subrayado amarillo debajo de "cashea" -->
+          <path d="M 15 142 Q 145 135 275 140" stroke="#FFE600" stroke-width="6.5" stroke-linecap="round" fill="none" filter="url(#neon-glow)"></path>
+
+          <!-- Línea 5: ya esta activo -->
+          <text x="0" y="222" fill="#FFE600" font-family="Inter, Arial, sans-serif" font-weight="900" font-style="italic" font-size="88" letter-spacing="-1.5" text-anchor="middle">
+            ya esta activo
+          </text>
+
+          <!-- Subrayado amarillo debajo de "esta activo" -->
+          <path d="M -165 242 Q 55 233 275 241" stroke="#FFE600" stroke-width="6.5" stroke-linecap="round" fill="none" filter="url(#neon-glow)"></path>
+
+          <!-- Destellos (Estrellas de 4 puntas) -->
+          <!-- Destello izquierdo grande -->
+          <path d="M -312 162 L -306 179 L -289 185 L -306 191 L -312 208 L -318 191 L -335 185 L -318 179 Z" fill="#FFE600" filter="url(#neon-glow)"></path>
+          <!-- Destello izquierdo pequeño -->
+          <path d="M -282 145 L -279 154 L -270 157 L -279 160 L -282 169 L -285 160 L -294 157 L -285 154 Z" fill="#FFE600"></path>
+
+          <!-- Destello derecho grande -->
+          <path d="M 312 126 L 319 146 L 339 153 L 319 160 L 312 180 L 305 160 L 285 153 L 305 146 Z" fill="#FFE600" filter="url(#neon-glow)"></path>
+          <!-- Destello derecho pequeño -->
+          <path d="M 340 174 L 343 183 L 352 186 L 343 189 L 340 198 L 337 189 L 328 186 L 337 183 Z" fill="#FFE600"></path>
+        </g>
+
+        <!-- Ícono Inferior: Bolsa de compras amarilla con check + destello + check -->
+        <g transform="translate(400, 815)">
+          <!-- Bolsa -->
+          <path d="M -36 -10 L -28 -10 L -24 26 L 12 26 L 16 -10 L 24 -10" fill="none"></path>
+          <rect x="-26" y="-8" width="40" height="36" rx="6" fill="#FFE600"></rect>
+          <!-- Asa de la bolsa -->
+          <path d="M -15 -8 L -15 -16 A 9 9 0 0 1 3 -16 L 3 -8" stroke="#FFE600" stroke-width="4.5" fill="none" stroke-linecap="round"></path>
+          <!-- Check negro dentro de la bolsa -->
+          <path d="M -13 10 L -7 16 L 4 4" stroke="#000000" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round" fill="none"></path>
+
+          <!-- Destello pequeño arriba a la derecha de la bolsa -->
+          <path d="M 28 -28 L 31 -19 L 40 -16 L 31 -13 L 28 -4 L 25 -13 L 16 -16 L 25 -19 Z" fill="#FFE600"></path>
+
+          <!-- Check amarillo a la derecha de la bolsa -->
+          <path d="M 25 14 L 34 23 L 52 5" stroke="#FFE600" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" fill="none"></path>
+        </g>
+      </svg>
+    </div>
+  </main>
+
+  <!-- Botón Discreto en la Esquina Inferior Derecha -->
+  <button id="btn-open-modal" type="button" class="fixed bottom-4 right-4 z-30 px-3.5 py-2 rounded-full bg-zinc-950/90 hover:bg-zinc-900 border border-zinc-800 hover:border-[#FFE600] text-zinc-400 hover:text-[#FFE600] text-xs font-semibold tracking-wide transition-all flex items-center gap-2 backdrop-blur-md cursor-pointer shadow-lg">
+    <svg class="w-3.5 h-3.5 text-[#FFE600]" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+      <path stroke-linecap="round" stroke-linejoin="round" d="M3 3h6v6H3V3zm12 0h6v6h-6V3zM3 15h6v6H3v-6zm12 3h3v3h-3v-3zm3-3h3v3h-3v-3zm-3-3h3v3h-3v-3z"></path>
+    </svg>
+    <span>Ver QR / Descargar</span>
+  </button>
+
+  <!-- MODAL LIMPIO: Generador de Código QR y Descargas -->
+  <div id="qr-modal" class="fixed inset-0 z-50 items-center justify-center p-4 bg-black/90 backdrop-blur-md flex">
+    <div class="bg-[#0D0D0F] border border-zinc-800 rounded-3xl max-w-md w-full p-6 shadow-2xl relative">
+      <!-- Cerrar -->
+      <button id="btn-close-modal" type="button" aria-label="Cerrar" class="absolute top-4 right-4 w-8 h-8 rounded-full bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-white flex items-center justify-center text-sm cursor-pointer transition-colors">
+        ✕
+      </button>
+
+      <div class="mb-4">
+        <span class="text-[11px] font-extrabold uppercase tracking-wider text-[#FFE600]">Código QR de Redirección</span>
+        <h2 class="text-xl font-black text-white mt-0.5">Comparte esta página</h2>
+        <p class="text-xs text-zinc-400 mt-1">
+          Al escanear este QR con la cámara del celular se abrirá directamente esta imagen.
+        </p>
+      </div>
+
+      <!-- Código QR Generado -->
+      <div class="bg-white p-4 rounded-2xl flex flex-col items-center justify-center mb-4">
+        <div id="qrcode" title="blob:https://062fitmp3ipt7eibjrcrdppx5et1h01kr5e50n969d9sdcimns-h994388388.scf.usercontent.goog/f5c50a9e-addb-415d-b2d8-351741668dd6"><canvas width="210" height="210" style="display: none;"></canvas><img src="data:image/png;base64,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" style="display: block;"></div>
+      </div>
+
+      <!-- Campo de URL editable -->
+      <div class="mb-4">
+        <label for="qr-url-input" class="block text-[11px] font-semibold text-zinc-400 mb-1.5">
+          Enlace al que redirige el QR:
+        </label>
+        <input id="qr-url-input" type="url" placeholder="https://tu-enlace.netlify.app" class="w-full bg-black border border-zinc-800 focus:border-[#FFE600] rounded-xl px-3 py-2 text-xs text-white outline-none">
+        <p id="local-hint" class="text-[11px] text-amber-400 mt-1.5 leading-relaxed">
+          💡 Estás viendo una vista previa local. Descarga el HTML abajo y súbelo gratis a <b>Netlify Drop</b> o <b>GitHub Pages</b>, luego pega aquí ese enlace público para que funcione desde cualquier celular.
+        </p>
+      </div>
+
+      <!-- Botones de Descarga -->
+      <div class="flex flex-col gap-2.5">
+        <button id="btn-download-qr" type="button" class="w-full py-3 px-4 rounded-xl bg-[#FFE600] hover:bg-[#FFD000] text-black font-extrabold text-xs sm:text-sm flex items-center justify-center gap-2 transition-all cursor-pointer">
+          <span>⬇️ Descargar Código QR (PNG)</span>
+        </button>
+
+        <div class="grid grid-cols-2 gap-2.5">
+          <button id="btn-download-image" type="button" class="py-2.5 px-3 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer">
+            <span>🖼️ Imagen PNG</span>
+          </button>
+
+          <button id="btn-download-html" type="button" class="py-2.5 px-3 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer">
+            <span>📄 Archivo HTML</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Lógica JavaScript -->
+  <script>
+    document.addEventListener('DOMContentLoaded', () => {
+      const modal = document.getElementById('qr-modal');
+      const qrContainer = document.getElementById('qrcode');
+      const urlInput = document.getElementById('qr-url-input');
+      const localHint = document.getElementById('local-hint');
+      const toast = document.getElementById('toast');
+      const toastText = document.getElementById('toast-text');
+      let toastTimer;
+
+      function showToast(message) {
+        toastText.textContent = message;
+        toast.classList.remove('opacity-0', '-translate-y-2');
+        toast.classList.add('opacity-100', 'translate-y-0');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+          toast.classList.remove('opacity-100', 'translate-y-0');
+          toast.classList.add('opacity-0', '-translate-y-2');
+        }, 2800);
+      }
+
+      // Detectar URL actual
+      const initialUrl = window.location.href;
+      urlInput.value = initialUrl;
+
+      function updateLocalHint(url) {
+        if (url.startsWith('file:') || url.startsWith('blob:') || url.startsWith('about:') || url.includes('localhost')) {
+          localHint.classList.remove('hidden');
+        } else {
+          localHint.classList.add('hidden');
+        }
+      }
+
+      function generateQR(targetUrl) {
+        const cleanUrl = (targetUrl || '').trim() || window.location.href;
+        qrContainer.innerHTML = '';
+        new QRCode(qrContainer, {
+          text: cleanUrl,
+          width: 210,
+          height: 210,
+          colorDark: '#000000',
+          colorLight: '#FFFFFF',
+          correctLevel: QRCode.CorrectLevel.M
+        });
+        updateLocalHint(cleanUrl);
+      }
+
+      // Render inicial
+      generateQR(initialUrl);
+
+      // Actualizar QR en vivo al editar la URL
+      urlInput.addEventListener('input', (e) => {
+        generateQR(e.target.value);
+      });
+
+      // Abrir / Cerrar Modal
+      document.getElementById('btn-open-modal').addEventListener('click', () => {
+        generateQR(urlInput.value);
+        modal.classList.remove('hidden');
+        modal.classList.add('flex');
+      });
+
+      function closeModal() {
+        modal.classList.add('hidden');
+        modal.classList.remove('flex');
+      }
+
+      document.getElementById('btn-close-modal').addEventListener('click', closeModal);
+      modal.addEventListener('click', (e) => {
+        if (e.target === modal) closeModal();
+      });
+
+      // 1. Descargar Código QR en PNG
+      document.getElementById('btn-download-qr').addEventListener('click', () => {
+        const qrCanvas = qrContainer.querySelector('canvas');
+        const qrImg = qrContainer.querySelector('img');
+
+        const exportCanvas = document.createElement('canvas');
+        exportCanvas.width = 300;
+        exportCanvas.height = 300;
+        const ctx = exportCanvas.getContext('2d');
+
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, 300, 300);
+
+        if (qrCanvas) {
+          ctx.drawImage(qrCanvas, 25, 25, 250, 250);
+        } else if (qrImg) {
+          ctx.drawImage(qrImg, 25, 25, 250, 250);
+        }
+
+        const link = document.createElement('a');
+        link.download = 'QR-Cashea-Activo.png';
+        link.href = exportCanvas.toDataURL('image/png');
+        link.click();
+        showToast('Código QR descargado en PNG');
+      });
+
+      // 2. Descargar la Imagen del Mensaje en PNG (800x1000 HD)
+      document.getElementById('btn-download-image').addEventListener('click', () => {
+        const svgElement = document.getElementById('cashea-artwork');
+        const serializer = new XMLSerializer();
+        const svgString = serializer.serializeToString(svgElement);
+        const svgBlob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
+        const url = URL.createObjectURL(svgBlob);
+
+        const img = new Image();
+        img.onload = () => {
+          const canvas = document.createElement('canvas');
+          canvas.width = 800;
+          canvas.height = 1000;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#000000';
+          ctx.fillRect(0, 0, 800, 1000);
+          ctx.drawImage(img, 0, 0, 800, 1000);
+          URL.revokeObjectURL(url);
+
+          const link = document.createElement('a');
+          link.download = 'Cashea-Activo.png';
+          link.href = canvas.toDataURL('image/png');
+          link.click();
+          showToast('Imagen PNG descargada');
+        };
+        img.src = url;
+      });
+
+      // 3. Descargar el Archivo HTML Completo
+      document.getElementById('btn-download-html').addEventListener('click', () => {
+        const htmlContent = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
+        const blob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'index.html';
+        link.click();
+        URL.revokeObjectURL(url);
+        showToast('Archivo index.html descargado');
+      });
+    });
+  </script>
+
+</body></html>
